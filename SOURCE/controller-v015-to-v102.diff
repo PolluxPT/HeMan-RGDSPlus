@@ -1,0 +1,284 @@
+--- dev/update-v015/SOURCE/heman/portbase/android/platform.cpp	2026-12-26 15:24:15.555110268 +0000
++++ dev/heman/portbase/android/platform.cpp	2026-12-26 18:49:50.545974174 +0000
+@@ -753,6 +753,41 @@
+ static bool trigger_l=false,trigger_r=false;
+ enum Action { NONE,ATTACK,JUMP,DASH_L,DASH_R,SWIPE_L,SWIPE_R };
+ static Action action=NONE,queued=NONE;
++// Classic has visible buttons over the old A swipe's start point. Use only
++// the original Classic swipe listener for physical A, leaving all other
++// gameplay input and the Default layout exactly as in v0.1.5.
++static void *(*game_ui_get)()=nullptr,*(*game_ui_pad)(void*)=nullptr;
++static uintptr_t classic_pad_vtable=0,classic_touch_vtable=0;
++static void (*classic_press)(void*,void*,const float*)=nullptr;
++static void (*classic_drag)(void*,void*,const float*)=nullptr;
++static void (*classic_release)(void*,void*,const float*)=nullptr;
++static void (*classic_relative)(void*)=nullptr;
++static void* classic_handler=nullptr;
++static int classic_pending=0,classic_active=0,classic_stage=0;
++static Uint32 classic_requested=0;
++static float classic_end[2]{};
++static void* classic_pad_handler(void* pad);
++static void classic_cancel(){
++ if(classic_active&&classic_handler&&classic_release&&game_ui_get&&game_ui_pad){
++   auto ui=game_ui_get();
++   if(ui&&classic_pad_handler(game_ui_pad(ui))==classic_handler)
++     classic_release(classic_handler,nullptr,classic_end);
++ }
++ classic_pending=classic_active=classic_stage=0;classic_handler=nullptr;
++}
++static void classic_a_request(){
++ float x=(held[SDL_CONTROLLER_BUTTON_DPAD_RIGHT]?1.f:0)-(held[SDL_CONTROLLER_BUTTON_DPAD_LEFT]?1.f:0);
++ if(x==0)x=lx;
++ classic_pending=x>.2f?1:x<-.2f?-1:facing<0?-1:1;
++ classic_requested=SDL_GetTicks();
++}
++static void* classic_pad_handler(void* pad){
++ if(!pad||!classic_pad_vtable||!classic_touch_vtable||!classic_press||!classic_drag||!classic_release||!classic_relative)return nullptr;
++ // ARM guest C++ vtable address points past the two standard header words.
++ if(*(uintptr_t*)pad!=classic_pad_vtable+8)return nullptr;
++ auto listener=*(void**)((char*)pad+72);
++ return listener&&*(uintptr_t*)listener==classic_touch_vtable+8?listener:nullptr;
++}
+ static int action_stage=0,action_id=1;static long action_frame=-1,action_done_frame=-1;
+ static float sx,sy,ex,ey;
+ static Uint32 last_attack=0;
+@@ -764,7 +799,7 @@
+ static void mode_change(){
+  cursor_visible=!cursor_visible;
+  for(int i=0;i<4;i++){finger(i,false,fingers[i].x,fingers[i].y);pending_up[i]=false;}
+- menu_release=false;action=queued=NONE;action_stage=0;jump_clear();fprintf(stderr,"Input mode: %s\n",cursor_visible?"menu cursor":"gameplay");
++ menu_release=false;action=queued=NONE;action_stage=0;jump_clear();classic_cancel();fprintf(stderr,"Input mode: %s\n",cursor_visible?"menu cursor":"gameplay");
+ }
+ static void action_start(Action a,long frame){
+  action=a;action_stage=0;action_frame=frame;action_id=(a==SWIPE_L||a==SWIPE_R)?0:1;
+@@ -791,6 +826,38 @@
+  else if(cursor_visible)action_request(left?SWIPE_L:SWIPE_R);
+  else action_request(left?DASH_L:DASH_R);
+ }
++// Pixel-based cursor speed is independent of aspect ratio. Short D-pad taps
++// make a precise 4px step even if DOWN and UP arrive in the same SDL poll.
++// A hold accelerates gradually, with immediate stop and no inertial drift.
++static Uint32 menu_clock=0,menu_held_ms=0;
++static float menu_last_dx=0,menu_last_dy=0;
++static void menu_delta(float dx,float dy){
++ menu_x=std::max(0.f,std::min(1.f-0.5f/std::max(1,g_width),menu_x+dx/1024.f));
++ menu_y=std::max(0.f,std::min(1.f-0.5f/std::max(1,g_height),menu_y+dy/768.f));
++}
++static void menu_cursor_step(Uint32 now){
++ if(!menu_clock){menu_clock=now?now:1;return;}
++ if((Sint32)(now-menu_clock)<0)return;
++ Uint32 elapsed=std::min<Uint32>(120,now-menu_clock);menu_clock=now;
++ if(!cursor_visible||menu_release||action!=NONE){
++   menu_held_ms=0;menu_last_dx=menu_last_dy=0;return;
++ }
++ float x=(held[SDL_CONTROLLER_BUTTON_DPAD_RIGHT]?1.f:0)-(held[SDL_CONTROLLER_BUTTON_DPAD_LEFT]?1.f:0);
++ float y=(held[SDL_CONTROLLER_BUTTON_DPAD_DOWN]?1.f:0)-(held[SDL_CONTROLLER_BUTTON_DPAD_UP]?1.f:0);
++ bool digital=x||y;
++ if(!digital){x=lx;y=ly;}
++ float mag=std::sqrt(x*x+y*y);
++ if(mag<.20f){menu_held_ms=0;menu_last_dx=menu_last_dy=0;return;}
++ x/=mag;y/=mag;
++ if(x*menu_last_dx+y*menu_last_dy<.85f)menu_held_ms=0;
++ menu_last_dx=x;menu_last_dy=y;
++ // Analytically integrate the ramp using midpoint time. At 12 FPS the
++ // initial movement remains small, and a long hold crosses a menu quickly.
++ float t=std::min(1.f,(menu_held_ms+elapsed*.5f)/450.f);
++ float speed=digital?(70.f+350.f*t*t):30.f+390.f*std::pow(std::min(1.f,(mag-.20f)/.80f),2.f);
++ menu_delta(x*speed*elapsed*.001f,y*speed*elapsed*.001f);
++ menu_held_ms=std::min<Uint32>(1000,menu_held_ms+elapsed);
++}
+ static void button(int b,bool down){
+  if(b<0||b>=SDL_CONTROLLER_BUTTON_MAX||held[b]==down)return;held[b]=down;
+  if(down)fprintf(stderr,"Input: %s (%s)\n",SDL_GameControllerGetStringForButton((SDL_GameControllerButton)b),cursor_visible?"menu":"gameplay");
+@@ -803,6 +870,13 @@
+  }
+  if(chance_recent()&&down&&(b==SDL_CONTROLLER_BUTTON_A||b==SDL_CONTROLLER_BUTTON_B||b==SDL_CONTROLLER_BUTTON_X||b==SDL_CONTROLLER_BUTTON_Y||b==SDL_CONTROLLER_BUTTON_LEFTSHOULDER||b==SDL_CONTROLLER_BUTTON_RIGHTSHOULDER)){chance_request=true;fprintf(stderr,"Chance swipe requested\n");return;}
+  if(cursor_visible){
++    // D-pad clicks remain exact; no nudge is injected into the game.
++    if(down&&!menu_release&&action==NONE){
++      if(b==SDL_CONTROLLER_BUTTON_DPAD_LEFT)menu_delta(-4,0);
++      if(b==SDL_CONTROLLER_BUTTON_DPAD_RIGHT)menu_delta(4,0);
++      if(b==SDL_CONTROLLER_BUTTON_DPAD_UP)menu_delta(0,-4);
++      if(b==SDL_CONTROLLER_BUTTON_DPAD_DOWN)menu_delta(0,4);
++    }
+     if(down&&(b==SDL_CONTROLLER_BUTTON_A||b==SDL_CONTROLLER_BUTTON_B||b==SDL_CONTROLLER_BUTTON_X||b==SDL_CONTROLLER_BUTTON_Y))menu_click();
+     if(down&&b==SDL_CONTROLLER_BUTTON_LEFTSHOULDER)chance_or_swipe(true);
+     if(down&&b==SDL_CONTROLLER_BUTTON_RIGHTSHOULDER)chance_or_swipe(false);
+@@ -811,7 +885,7 @@
+  if(!down)return;
+  if(b==SDL_CONTROLLER_BUTTON_Y)action_request(ATTACK);
+  if(b==SDL_CONTROLLER_BUTTON_B){if(jump_available)jump_press();else action_request(JUMP);}
+- if(b==SDL_CONTROLLER_BUTTON_A)action_request(facing<0?DASH_L:DASH_R);
++ if(b==SDL_CONTROLLER_BUTTON_A){if(classic_handler)classic_a_request();else action_request(facing<0?DASH_L:DASH_R);}
+  if(b==SDL_CONTROLLER_BUTTON_LEFTSHOULDER)action_request(DASH_L);
+  if(b==SDL_CONTROLLER_BUTTON_RIGHTSHOULDER)action_request(DASH_R);
+  if(b==SDL_CONTROLLER_BUTTON_X){if(power_available)power_request=true;else {tap_button(3,true,.948f,.092f);tap_button(3,false,.948f,.092f);}}
+@@ -918,6 +992,34 @@
+  jump_locked=locked;jump_latched=false;
+  if(locked||cursor_visible)jump_clear();
+ }
++static void classic_a_tick(void* data,bool enabled){
++ if(!enabled||!classic_handler){classic_pending=classic_active=classic_stage=0;return;}
++ if(classic_pending&&SDL_GetTicks()-classic_requested>600)classic_pending=0;
++ auto in=(unsigned char*)game_data_get(data,4);if(!in)return;
++ if(!classic_active){
++   // Do not steal a natural touch or an existing shoulder swipe.
++   if(!classic_pending||(action!=NONE&&action!=ATTACK)||*(int*)(in+20)!=0)return;
++   classic_active=classic_pending;classic_pending=0;classic_stage=0;
++ }
++ float direction=classic_active<0?-1.f:1.f;
++ // Logical swipe length, normalized by the original listener's 64-unit
++ // divisor. Start in free space; no UI button hit-test is involved.
++ float start[2]={direction>0?g_width*.57f:g_width*.87f,g_height*.50f};
++ float end[2]={start[0]+direction*174.f,start[1]};
++ if(classic_stage==0){
++   classic_end[0]=start[0];classic_end[1]=start[1];
++   classic_press(classic_handler,nullptr,start);
++   classic_stage=1;
++ }else if(classic_stage==1){
++   classic_drag(classic_handler,nullptr,end);
++   classic_relative(classic_handler);
++   classic_drag(classic_handler,nullptr,end);
++   classic_end[0]=end[0];classic_end[1]=end[1];classic_stage=2;
++ }else{
++   classic_release(classic_handler,nullptr,end);
++   classic_active=classic_stage=0;
++ }
++}
+ static ABI_ATTR void heman_game_tick(void* manager,float dt){
+  auto data=*(void**)((char*)manager+24);if(!data)return;
+  last_game_tick=SDL_GetTicks();
+@@ -926,6 +1028,13 @@
+  if(!locked&&!auto_gameplay&&!manual_mode){if(cursor_visible)mode_change();auto_gameplay=true;}
+  if(locked&&auto_gameplay&&!manual_mode){if(!cursor_visible)mode_change();auto_gameplay=false;}
+  jump_tick_begin(locked);
++ void* ui=(!locked&&!cursor_visible&&game_ui_get)?game_ui_get():nullptr;
++ void* listener=ui&&game_ui_pad?classic_pad_handler(game_ui_pad(ui)):nullptr;
++ if(listener!=classic_handler){
++   classic_pending=classic_active=classic_stage=0;
++   classic_handler=listener;
++   if(listener)fprintf(stderr,"Classic A: native swipe listener active\n");
++ }
+  if(power_request){power_request=false;if(!locked&&!cursor_visible)do_power();}
+  static float px=0,py=0;
+  float x,y;movement_vector(x,y);if(x>.2f)facing=1;else if(x<-.2f)facing=-1;
+@@ -937,7 +1046,13 @@
+        else{if(*state!=2)*state=4;dir[0]=px;dir[1]=py;direct_move_seen=false;}
+     }
+  }else if(locked)direct_move_seen=false;
++ int before=classic_stage;
++ classic_a_tick(data,!locked&&!cursor_visible&&!chance_recent());
+  game_data_tick(data,dt);
++ if(before==1&&classic_stage==2){
++   auto sw=(unsigned char*)game_data_get(data,4);
++   if(sw)fprintf(stderr,"Classic A swipe classified: %d\n",*(int*)(sw+28));
++ }
+ }
+ extern "C" void heman_install_game_input(so_module* m){
+  auto tick=so_symbol(m,"_ZN16GameInputManager4tickEf");
+@@ -948,6 +1063,14 @@
+  #define SYM(v,n) v=(decltype(v))so_symbol(m,n)
+  SYM(gs_get,"_ZN11GameSystems3getEv");SYM(gs_scoring,"_ZN11GameSystems14getGameScoringEv");SYM(scoring_busy,"_ZN11GameScoring10isIHTPBusyEv");
+  SYM(cgo_get,"_ZN17CachedGameObjects3getEv");SYM(cgo_player,"_ZN17CachedGameObjects9getPlayerEi");SYM(pc_extract,"_ZN16CPlayerCharacter22extractPlayerComponentEPN4helo12GoGameObjectE");SYM(pc_use,"_ZN16CPlayerCharacter13useConsumableEN15GameDataManager14ConsumableTypeE");SYM(gdm_get,"_ZN9SingletonI15GameDataManagerE11getInstanceEv");SYM(gdm_script,"_ZN15GameDataManager15addedScriptIHTPEh");SYM(pc_power,"_ZN16CPlayerCharacter25changeToIHaveThePowerModeEv");SYM(sp_release,"_ZN5boost6detail15sp_counted_base7releaseEv");
++ SYM(game_ui_get,"_ZN6GameUI3getEv");SYM(game_ui_pad,"_ZN6GameUI10getGamePadEv");
++ classic_pad_vtable=so_symbol(m,"_ZTV14VisibleGamePad");
++ classic_touch_vtable=so_symbol(m,"_ZTV20TouchPadHeManVisible");
++ SYM(classic_press,"_ZN20TouchPadHeManVisible9onPressedEPN4helo6widget9WTouchPadEPKNS0_6Point2E");
++ SYM(classic_drag,"_ZN20TouchPadHeManVisible9onDraggedEPN4helo6widget9WTouchPadEPKNS0_6Point2E");
++ SYM(classic_release,"_ZN20TouchPadHeManVisible19onDraggingCompletedEPN4helo6widget9WTouchPadEPKNS0_6Point2E");
++ SYM(classic_relative,"_ZN13TouchPadHeMan22updateRelativePositionEv");
++ fprintf(stderr,"Classic A fix: %s\n",classic_pad_vtable&&classic_touch_vtable&&classic_press&&classic_drag&&classic_release&&classic_relative?"available":"unavailable; original mapping retained");
+  SYM(gs_input_manager,"_ZN11GameSystems15getInputManagerEv");SYM(manager_data,"_ZN16GameInputManager16getGameInputDataEv");
+  jump_default_addr=so_symbol(m,"_ZN14DefaultGamePad12getJumpValueEv");
+  jump_visible_addr=so_symbol(m,"_ZN14VisibleGamePad12getJumpValueEv");
+@@ -1017,6 +1140,42 @@
+    jump_tick_begin(true);if(getter(nullptr))return 26;
+   }
+  }
++ // Test the one new path using the original Classic listener and real
++ // InputData classifier, not a manufactured swipe result.
++ alignas(16) unsigned char pad[96]={},listener[40]={};
++ *(uintptr_t*)pad=classic_pad_vtable+8;
++ *(void**)(pad+72)=listener;*(uintptr_t*)listener=classic_touch_vtable+8;
++ *(void**)(listener+12)=test_manager;
++ test_manager[36]=1;
++ if(classic_pad_handler(pad)!=listener)return 30;
++ auto original_default_vtable=so_symbol(jump_mod,"_ZTV14DefaultGamePad");
++ *(uintptr_t*)pad=original_default_vtable+8;
++ if(classic_pad_handler(pad))return 31;
++ *(uintptr_t*)pad=classic_pad_vtable+8;
++ for(float dt:{1.f/60,1.f/20,1.f/12,1.f/8}){
++   for(int dir:{-1,1}){
++     memset(test_data,0,sizeof test_data);test_data[432]=1;
++     auto move=(unsigned char*)game_data_get(test_data,0);
++     auto attack=(unsigned char*)game_data_get(test_data,3);
++     *(float*)move=1.f;*(int*)(move+20)=3;*(int*)(attack+20)=3;
++     classic_handler=classic_pad_handler(pad);classic_active=classic_pending=classic_stage=0;
++     cursor_visible=false;action=queued=NONE;facing=dir;
++     button(SDL_CONTROLLER_BUTTON_A,true);button(SDL_CONTROLLER_BUTTON_A,false);
++     if(classic_pending!=dir||action!=NONE)return 32;
++     bool classified=false;
++     for(int i=0;i<5;i++){
++       classic_a_tick(test_data,true);
++       game_data_tick(test_data,dt);
++       int swipe=*(int*)(g+28);
++       if(swipe==(dir<0?5:6))classified=true;
++       if(*(float*)move!=1.f||*(int*)(move+20)!=3||*(int*)(attack+20)!=3)return 33;
++     }
++     if(!classified||classic_active||classic_pending){fprintf(stderr,"Classic A classifier failed dt=%.3f dir=%d\n",dt,dir);return 34;}
++     fprintf(stderr,"Classic A original classifier passed dt=%.3f direction=%d\n",dt,dir);
++   }
++ }
++ classic_handler=nullptr;
++ fprintf(stderr,"CLASSIC A SELFTEST: both directions at four frame timings; original swipe listener/classifier, movement and attack preserved; Default excluded\n");
+  test_restore(getaddr,system_original);
+  fprintf(stderr,"JUMP SELFTEST: both real gamepad getter entry points, 8 timing cases, original touch truth table, release/repress, lock suppression passed\n");
+  return 0;
+@@ -1024,10 +1183,11 @@
+ extern "C" bool android_platform_pump(void){
+  int winw=g_width,winh=g_height;SDL_GetWindowSize(g_window,&winw,&winh);if(winw<1)winw=g_width;if(winh<1)winh=g_height;
+  SDL_Event e;while(SDL_PollEvent(&e)){
++ menu_cursor_step(e.common.timestamp?e.common.timestamp:SDL_GetTicks());
+  switch(e.type){
+  case SDL_QUIT: android_app_request_exit("user requested");return false;
+  case SDL_CONTROLLERDEVICEADDED:pad_added(e.cdevice.which);break;
+- case SDL_CONTROLLERDEVICEREMOVED:pad_removed(e.cdevice.which);for(int i=0;i<4;i++)finger(i,false,fingers[i].x,fingers[i].y);memset(held,0,sizeof held);jump_clear();lx=ly=rx=ry=0;break;
++ case SDL_CONTROLLERDEVICEREMOVED:pad_removed(e.cdevice.which);for(int i=0;i<4;i++)finger(i,false,fingers[i].x,fingers[i].y);memset(held,0,sizeof held);jump_clear();classic_cancel();lx=ly=rx=ry=0;break;
+  case SDL_CONTROLLERBUTTONDOWN:case SDL_CONTROLLERBUTTONUP:button(e.cbutton.button,e.type==SDL_CONTROLLERBUTTONDOWN);break;
+  case SDL_JOYHATMOTION: if(e.jhat.hat==0){
+    button(SDL_CONTROLLER_BUTTON_DPAD_UP,e.jhat.value&SDL_HAT_UP);
+@@ -1067,8 +1227,7 @@
+  if(combo_since&&held[SDL_CONTROLLER_BUTTON_BACK]&&held[SDL_CONTROLLER_BUTTON_START]&&SDL_GetTicks()-combo_since>=1500){android_app_request_exit("START+SELECT held");combo_since=0;}
+  if(!cursor_visible&&held[SDL_CONTROLLER_BUTTON_Y]&&action==NONE&&queued==NONE&&SDL_GetTicks()-last_attack>=240)action_request(ATTACK);
+  action_advance(android_egl_frames());
+- static Uint32 last=SDL_GetTicks();Uint32 now=SDL_GetTicks();float dt=std::min(.15f,(now-last)/1000.f);last=now;
+- if(cursor_visible&&!menu_release&&action==NONE&&(rx!=0||ry!=0)){menu_x=std::max(.0f,std::min(1.f,menu_x+rx*dt*.8f));menu_y=std::max(.0f,std::min(1.f,menu_y+ry*dt*.8f));}
++ menu_cursor_step(SDL_GetTicks());
+  return !android_app_exit_requested();
+ }
+ extern "C" int heman_input_selftest(){
+@@ -1110,6 +1269,24 @@
+  action=queued=NONE;button(SDL_CONTROLLER_BUTTON_X,true);button(SDL_CONTROLLER_BUTTON_X,false);
+  if(!power_request||action!=NONE)return 31;
+  power_request=false;power_available=false;
++ // Cursor tap, slow first held step, accelerated hold, stop and diagonal.
++ cursor_visible=true;action=queued=NONE;menu_release=false;
++ menu_x=menu_y=.5f;menu_clock=1000;menu_held_ms=0;menu_last_dx=menu_last_dy=0;
++ button(SDL_CONTROLLER_BUTTON_DPAD_RIGHT,true);button(SDL_CONTROLLER_BUTTON_DPAD_RIGHT,false);
++ if(fabsf((menu_x-.5f)*1024.f-4.f)>.01f)return 40;
++ float start=menu_x;button(SDL_CONTROLLER_BUTTON_DPAD_RIGHT,true);menu_cursor_step(1080);
++ float first=(menu_x-start)*1024.f;if(first<4.f||first>16.f)return 41;
++ for(int i=1;i<=6;i++)menu_cursor_step(1080+i*80);
++ start=menu_x;menu_cursor_step(1640);
++ float faster=(menu_x-start)*1024.f;if(faster<25.f||faster>36.f)return 42;
++ button(SDL_CONTROLLER_BUTTON_DPAD_RIGHT,false);start=menu_x;menu_cursor_step(1720);
++ if(menu_x!=start)return 43;
++ menu_x=menu_y=.5f;menu_held_ms=0;
++ button(SDL_CONTROLLER_BUTTON_DPAD_UP,true);button(SDL_CONTROLLER_BUTTON_DPAD_RIGHT,true);
++ float a=menu_x,b=menu_y;menu_cursor_step(1800);
++ if(fabsf((menu_x-a)*1024.f+(menu_y-b)*768.f)>.05f)return 44;
++ button(SDL_CONTROLLER_BUTTON_DPAD_UP,false);button(SDL_CONTROLLER_BUTTON_DPAD_RIGHT,false);
++ fprintf(stderr,"CURSOR SELFTEST: accurate 4px taps, slow start, accelerated hold, instant stop and equal diagonal physical-pixel speed passed\n");
+  fprintf(stderr,"INPUT SELFTEST: menu, original touch fallback, queued swipe, restored A/Y/X/L1/R1 mapping passed\n");return 0;
+ }
+ /* ------------------------------------------------------------------ *

@@ -1,0 +1,54 @@
+--- dev/update-v102/SOURCE/heman/portbase/android/platform.cpp	2026-12-26 18:52:18.980979058 +0000
++++ dev/update-v103/SOURCE/heman/portbase/android/platform.cpp	2026-12-26 19:18:42.172176501 +0000
+@@ -1054,7 +1054,51 @@
+    if(sw)fprintf(stderr,"Classic A swipe classified: %d\n",*(int*)(sw+28));
+  }
+ }
++// Reset the saved gamepad preference after the original profile initialization.
++// No gamepad/input queries are modified for the remainder of the session.
++static int (*get_gamepad)(void*)=nullptr;
++static void (*set_gamepad)(void*,int)=nullptr;
++static uintptr_t profile_init_addr=0;
++static unsigned char profile_init_original[12];
++static void startup_profile_init(void* self){
++ auto aligned=(char*)(profile_init_addr&~1u);
++ memcpy(aligned,profile_init_original,sizeof profile_init_original);
++ __builtin___clear_cache(aligned,aligned+sizeof profile_init_original);
++ ((void(*)(void*))profile_init_addr)(self);
++ bool test=getenv("HEMAN_TEST_DEFAULT_CONTROLS")!=nullptr;
++ if(test){set_gamepad(self,2);if(get_gamepad(self)!=2)_exit(91);}
++ int saved=get_gamepad(self);
++ if(saved==2)set_gamepad(self,1);
++ int actual=get_gamepad(self);
++ fprintf(stderr,"Startup controls: %s -> %s (once per launch)\n",saved==2?"Classic":"Default",actual==1?"Default":"Classic");
++ if(test){
++    if(actual!=1)_exit(92);
++    set_gamepad(self,2);
++    if(get_gamepad(self)!=2)_exit(93);
++    set_gamepad(self,1);
++    if(get_gamepad(self)!=1)_exit(94);
++    fprintf(stderr,"CONTROL PREFERENCE SELFTEST: saved Classic -> Default, subsequent Classic and Default selections honored\n");
++ }
++}
++static void install_startup_controls(so_module* m){
++ auto addr=so_symbol(m,"_ZN15GameDataManager13singletonInitEv");
++ auto getter=so_symbol(m,"_ZN15GameDataManager21getCurrentGamePadTypeEv");
++ auto setter=so_symbol(m,"_ZN15GameDataManager21setCurrentGamePadTypeEN6GameUI11GamePadTypeE");
++ const unsigned char head[]={0x2d,0xe9,0xf0,0x47,0x04,0x46,0x94,0xb0};
++ const unsigned char gethead[]={0x10,0xb5,0x00,0x6b,0xfc,0xf7,0x8c,0xfc};
++ const unsigned char sethead[]={0x10,0xb5,0x02,0x29,0x14,0xbf,0x00,0x21};
++ if(addr&&setter&&getter&&!memcmp((void*)(addr&~1u),head,sizeof head)&&!memcmp((void*)(getter&~1u),gethead,sizeof gethead)&&!memcmp((void*)(setter&~1u),sethead,sizeof sethead)){
++   get_gamepad=(decltype(get_gamepad))getter;
++   set_gamepad=(decltype(set_gamepad))setter;
++   profile_init_addr=addr;
++   memcpy(profile_init_original,(void*)(addr&~1u),sizeof profile_init_original);
++   hook_address(m,addr,(uintptr_t)startup_profile_init);
++   __builtin___clear_cache((char*)(addr&~1u),(char*)(addr&~1u)+12);
++   fprintf(stderr,"Default startup preference installed; live settings remain selectable\n");
++ }else fprintf(stderr,"Default startup preference unavailable on this game revision\n");
++}
+ extern "C" void heman_install_game_input(so_module* m){
++ install_startup_controls(m);
+  auto tick=so_symbol(m,"_ZN16GameInputManager4tickEf");
+  game_data_tick=(decltype(game_data_tick))so_symbol(m,"_ZN13GameInputData4tickEf");
+  game_data_get=(decltype(game_data_get))so_symbol(m,"_ZN13GameInputData8getInputENS_5INPUTE");

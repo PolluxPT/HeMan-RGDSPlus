@@ -1,0 +1,17 @@
+**/runtime/
+**/gamedata/
+**/SaveData/
+**/backups/
+**/.prepare/
+**/.cache/
+**/cache/
+*.apk
+*.obb
+*.7z
+*.zip
+*.log
+*.table
+*.pyc
+__pycache__/
+*.o
+*.a
